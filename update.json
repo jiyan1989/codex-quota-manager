@@ -1,12 +1,12 @@
 {
-  "tag_name": "v1.5.6",
+  "tag_name": "v1.6.0",
   "draft": false,
   "prerelease": false,
   "assets": [
     {
-      "name": "CodexQuotaManager-v1.5.6-windows-x64.zip",
-      "browser_download_url": "https://github.com/jiyan1989/codex-quota-manager/releases/download/v1.5.6/CodexQuotaManager-v1.5.6-windows-x64.zip",
-      "digest": "sha256:73fabf6e7f74af605ac657a0b2d81dfe769ad3017a9f38c7bb3b0461be7fca50"
+      "name": "CodexQuotaManager-v1.6.0-windows-x64.zip",
+      "browser_download_url": "https://github.com/jiyan1989/codex-quota-manager/releases/download/v1.6.0/CodexQuotaManager-v1.6.0-windows-x64.zip",
+      "digest": "sha256:e94e5383e71ec71c8dab0b1cac31aa43ebfc4f997f60eb617e97e3475c5286a0"
     }
   ]
 }
