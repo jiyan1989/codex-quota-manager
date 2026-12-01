@@ -1056,6 +1056,7 @@ function Start-AllMonitor {
             if($command -eq 'Cancel'){foreach($record in $fleet.threads.Values){$record.phase='cancelled'}}
             Set-Phase $(if($command -eq 'Stop'){'stopped'}else{'cancelled'});break
         }
+        $catalog=$null
         try {
             Read-MonitorSettings
             $version=Get-DesktopVersion
@@ -1160,6 +1161,19 @@ function Start-AllMonitor {
         } catch {
             $readReason=$_.Exception.Message
             $script:RunDirectory=$rootDirectory;$script:Journal=$fleet;$script:ThreadId='all';$script:OwnerId=$null
+            # The catalog is independent of the desktop connection. Publish it even
+            # when live snapshots fail, without inferring task state or eligibility.
+            if($null -ne $catalog){
+                $fleet.chats=@(foreach($chat in $catalog.chats){
+                    @{
+                        id=$chat.id;title=([string]$chat.title -replace '[\r\n\t]',' ')
+                        workspace=$chat.cwd;runtime='状态未确认';goalStatus=$null
+                        monitorPhase=$fleet.threads[$chat.id].phase
+                        waitReason='已找到任务，等待 Codex 确认运行状态'
+                    }
+                })
+                $fleet.counts=@{catalog=$catalog.total;desktopCatalog=$catalog.ids.Count;loaded=0}
+            }
             Write-ConnectionStatus (Get-ConnectionProblem $readReason)
             $script:CodexInstallation=$null
             $failures++;Write-Event 'all-read-error' @{error=$readReason;failures=$failures}
@@ -1168,6 +1182,7 @@ function Start-AllMonitor {
             foreach($record in $fleet.threads.Values){$record.recoverySeenAt=$null}
             Save-Journal
             if($readReason -match 'identity mismatch|Unsupported|request-version-mismatch|Invalid simulated|Real quota is insufficient|requires explicit' -or (Test-FailureLimitReached $failures)){Set-Phase 'needs_attention' @{reason=$readReason};break}
+            if($Once){break}
             $delay=$fleet.nextPollSeconds
         }
         if(!(Wait-Poll $delay)){break}
