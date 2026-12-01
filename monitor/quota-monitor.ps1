@@ -303,6 +303,7 @@ function Get-ChineseEvent($Name,$Details) {
         'interrupt-response' { if($script:Journal.pausedForGoal){return "$label 的目标暂停请求已完成，等待状态确认。"};if($Details.interruptedTurnId){return "客户端已接收$label 的中断请求，正在等待暂停确认。"};return "$label 的轮次已变化，没有中断新的任务。" }
         'paused' { if($script:Journal.manualHold){return "已确认$label 手动暂停；不会自动继续，可右键开始或登记自动继续。"};return "已确认$label 暂停。额度可用并通过两次检查后恢复，无需等待原重置时间。" }
         'recovery-first-check' { return "$label 已通过第一次恢复检查，至少等待 $RecoveryConfirmSeconds 秒，再次确认额度和任务状态。" }
+        'desktop-goal-resumed' { return "$label 正在 Codex 客户端里打开，外部拿不到写入锁；已把目标状态由 $($Details.from) 改回进行中，等客户端接着执行。" }
         'resume_submitting' { return "正在发送$label 的继续请求，请任务先检查已有进度，避免重复操作。" }
         'resume-response' { if($Details.ok){return "客户端已接受$label 的继续请求，正在确认新一轮执行。"};return "$label 的继续请求尚未确认成功，请等待状态核实。" }
         'resumed' { return "已确认$label 开始继续执行。" }
@@ -621,7 +622,10 @@ function Ensure-ControlThread($Id) {
     }catch{
         $message=[string]$_.Exception.Message
         # 桌面端正在持有该会话的写入锁时，外部进程无法接管；这属于平台限制，不是故障。
-        if($message -match 'writer lock|拒绝访问|os error 5|Access is denied'){throw 'thread-busy-elsewhere'}
+        # Codex 在不同版本里会给出不同文案：文件锁拒绝访问、或 "already has an active writer"。
+        if($message -match 'writer|拒绝访问|os error 5|Access is denied|in use|busy|正在使用'){
+            throw 'thread-busy-elsewhere'
+        }
         if($message -match 'already loaded|已加载'){$script:ControlLoaded[$Id]=$true;return $true}
         throw
     }
@@ -1058,6 +1062,16 @@ function Get-GoalDecision($State,$Snapshot,$Quota,[long]$Now) {
 }
 function Get-Decision($State, $Snapshot, $Quota, [long]$Now) {
     if(!(Test-ManagedTask $State) -and !$State.forcePause){return "Wait"}
+    # 会话被桌面端占用时读不到回合，只能靠目标状态判断能否续跑。
+    if($Snapshot.threadRuntimeStatus.type -eq 'desktopLocked'){
+        if($State.phase -in @('pause_pending','resume_submitting')){return 'Wait'}
+        if($State.phase -in @('paused','queued')){
+            if((Test-AutoResumeAllowed $State) -and $Quota.allowed -and (Test-ManagedQuotaReady $Quota $State) -and $Snapshot.threadGoal.status -in @('usageLimited','paused')){
+                return 'DesktopGoalResume'
+            }
+        }
+        return 'Wait'
+    }
     $active = Get-ActiveTurn $Snapshot
     $turns = @(Get-Turns $Snapshot)
     $latest = $(if ($turns.Count) {$turns[-1]} else {$null})
@@ -1464,6 +1478,21 @@ function Update-ThreadState($snapshot, $quota, [long]$now) {
                 $script:Journal.phase='paused';Save-Journal;Write-Event 'quota-interrupted' @{turnId=$latest.turnId}
             }
             'UserChanged' { Set-Phase 'cancelled' @{reason='user-or-another-client-started-new-work'} }
+            'DesktopGoalResume' {
+                # 会话在桌面端开着、拿不到写入锁，唯一可行的续跑入口是目标状态。
+                $before=$snapshot.threadGoal.status
+                $reply=Invoke-ControlRpc 'thread/goal/set' @{threadId=$ThreadId;status='active'} 25
+                if($reply.goal.status -eq 'active'){
+                    $script:Journal.phase='queued'
+                    $script:Journal.manualStart=$false
+                    $script:Journal.recoverySeenAt=$null
+                    $script:Journal.desktopResumeAt=[DateTimeOffset]::UtcNow.ToString('o')
+                    Save-Journal
+                    Write-Event 'desktop-goal-resumed' @{from=$before}
+                } else {
+                    Set-Phase 'needs_attention' @{reason='goal-resume-not-confirmed'}
+                }
+            }
             'Pause' {
                 $active=Get-ActiveTurn $snapshot
                 $script:Journal.pausedSource='monitor'
