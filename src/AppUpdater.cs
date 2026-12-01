@@ -52,11 +52,22 @@ static class AppUpdater {
     public static UpdateRelease Check(string directory){
         Directory.CreateDirectory(directory);string file=Path.Combine(directory,"release-"+Guid.NewGuid().ToString("N")+".json");
         try{
-            try{Download("https://raw.githubusercontent.com/"+Repository+"/main/update.json",file,4*1024*1024);}
-            catch(WebException){Download("https://api.github.com/repos/"+Repository+"/releases/latest",file,4*1024*1024);}
-            return ParseRelease(File.ReadAllText(file,Encoding.UTF8));
+            try {
+                var release = ReadRelease("https://raw.githubusercontent.com/"+Repository+"/refs/heads/main/update.json", file);
+                if (release != null && new Version(release.Version) > new Version(CurrentVersion)) return release;
+                // A CDN can serve an older manifest with a successful HTTP response.
+                // Confirm the latest stable release before reporting that no update exists.
+            } catch (WebException) { }
+              catch (InvalidDataException) { }
+              catch (ArgumentException) { }
+              catch (InvalidOperationException) { }
+            return ReadRelease("https://api.github.com/repos/"+Repository+"/releases/latest", file);
         }
         finally{if(File.Exists(file))File.Delete(file);}
+    }
+    static UpdateRelease ReadRelease(string url, string file) {
+        Download(url, file, 4*1024*1024);
+        return ParseRelease(File.ReadAllText(file, Encoding.UTF8));
     }
     public static string Hash(string path){using(var sha=SHA256.Create())using(var file=File.OpenRead(path))return BitConverter.ToString(sha.ComputeHash(file)).Replace("-","").ToLowerInvariant();}
     public static string ExtractVerified(string zip,string hash,string expectedVersion,string directory){

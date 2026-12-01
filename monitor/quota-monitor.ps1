@@ -52,12 +52,18 @@ function Write-JsonAtomic($Path, $Value) {
     [IO.File]::Move($temporary, $Path, $true)
 }
 function Read-Json($Path) {
-    for($attempt=0;$attempt -lt 4;$attempt++){
+    # File.Replace 存在极短的"目标暂不存在"窗口，且 .NET 调用异常会被包成
+    # MethodInvocationException，原先只 catch [IO.IOException] 会漏掉这种情形。
+    for($attempt=0;$attempt -lt 12;$attempt++){
         try {
             $stream=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
             try {$reader=[IO.StreamReader]::new($stream,$script:Utf8);$raw=$reader.ReadToEnd()} finally {$stream.Dispose()}
             return $raw | ConvertFrom-Json -AsHashtable -Depth 100
-        } catch [IO.IOException] {if($attempt -eq 3){throw};Start-Sleep -Milliseconds 30}
+        } catch {
+            $io=$_.Exception -is [IO.IOException] -or $_.Exception.InnerException -is [IO.IOException]
+            if(!$io -or $attempt -ge 11){throw}
+            Start-Sleep -Milliseconds 15
+        }
     }
 }
 function Read-MonitorSettings {
@@ -203,6 +209,12 @@ function Get-ChineseReason($Reason) {
     switch -Regex ([string]$Reason) {
         'Codex location invalid' { return '所选 Codex 位置不可用，请在设置中的“Codex 位置”重新选择，或恢复自动查找。' }
         'Codex CLI executable was not found' { return '未找到 Codex 运行程序，请打开 Codex，或在设置中的“Codex 位置”选择它的程序文件。' }
+        'Desktop control endpoint unavailable' { return '未检测到 Codex 任务控制接口。仍可查看额度和任务列表，自动暂停和续跑暂不可用。' }
+        'thread-pause-unavailable' { return '该聊天正在 Codex 客户端里执行，外部进程无法直接中断。请在该聊天里点停止，或等本轮结束；任务管家仍会在额度恢复后自动续跑。' }
+        'thread-busy-elsewhere' { return '该聊天正在 Codex 中执行，暂不接管控制；等它空闲后自动继续处理。' }
+        'Control RPC turn/start' { return '续跑请求被 Codex 拒绝，未确认发送成功。为避免重复执行，已停止本次自动处理，请查看该聊天进度。' }
+        'Control RPC thread/resume|Control RPC turn/interrupt' { return 'Codex 控制通道返回错误，已保留进度并在下一轮重试；完整原因见日志。' }
+        'Codex control server closed|Control RPC timeout' { return '与 Codex 控制进程的连接已断开或超时，正在自动重连。' }
         'Codex desktop is not connected' { return 'Codex 桌面客户端未连接，请打开并登录后点击刷新。' }
         'resume-outcome-unknown-no-resend' { return '没有确认到继续请求的结果。为避免重复执行，已停止自动处理；请先查看聊天当前进度。' }
         'pause-not-confirmed' { return '客户端尚未确认暂停结果，请查看聊天是否仍在执行。' }
@@ -212,7 +224,7 @@ function Get-ChineseReason($Reason) {
         'thread-finished-before-pause-confirmation' { return '任务在暂停确认前已经完成。' }
         'identity mismatch|identity/mode mismatch' { return '账号或聊天身份与保存的记录不一致，请核对登录账号和状态目录。' }
         'mode mismatch' { return '当前运行模式与已有记录不一致，请使用对应的模式或另一个状态目录。' }
-        'Unsupported snapshot|request-version-mismatch' { return '当前 Codex 版本暂不兼容，额度保护已停止，请检查任务管家更新。' }
+        'Unsupported snapshot|request-version-mismatch' { return 'Codex 任务控制协议暂不兼容。仍可查看额度和任务列表，自动暂停和续跑暂不可用。' }
         'Invalid monitor settings' { return '设置文件中的查询间隔或暂停阈值无效，请在窗口内重新保存设置。' }
         'Conversion from JSON|Invalid IPC frame' { return '客户端返回的数据无法解析。请使用最新脚本；若仍失败，保留事件日志排查。' }
         'timeout|timed out|超时' { return '等待客户端响应超时，请确认 Codex 客户端保持打开且网络可用。' }
@@ -234,6 +246,7 @@ function Get-ConnectionProblem($Reason) {
         'Codex location invalid' {'location-invalid';break}
         'Codex CLI executable was not found|Codex desktop package was not found' {'codex-missing';break}
         'Unsupported snapshot|request-version-mismatch' {'incompatible';break}
+        'Desktop control endpoint unavailable' {'control-unavailable';break}
         'identity mismatch|identity/mode mismatch' {'identity-mismatch';break}
         'account login is required' {'login-required';break}
         'Codex desktop is not connected|connection closed|server closed|broken pipe|管道.*结束' {'disconnected';break}
@@ -491,7 +504,7 @@ function Connect-Ipc([switch]$WithoutOwner) {
     Close-Ipc
     $script:Pipe = [IO.Pipes.NamedPipeClientStream]::new('.', 'codex-ipc', [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
     try {$script:Pipe.Connect(4000)}
-    catch {Close-Ipc;throw 'Codex desktop is not connected.'}
+    catch {Close-Ipc;throw 'Desktop control endpoint unavailable.'}
     $script:ClientId = 'initializing-client'
     $reply = Invoke-Ipc 'initialize' @{clientType='quota-monitor-v1'} 0
     $script:ClientId = $reply.result.clientId
@@ -515,6 +528,222 @@ function Get-Snapshot {
         }
     }
 }
+# ============================================================================
+# v1.6.0 控制通道：官方 app-server JSON-RPC
+# Codex 26.1120 起移除了旧的 codex-ipc 命名管道与 thread-stream / owner-discovery
+# 协议，桌面端改为把 codex app-server 挂在自身 stdio 上（外部不可附加）。
+# 这里改用官方且有 JSON Schema 约束的 app-server 通道：额度、会话列表、会话状态、
+# 中断与续跑全部走同一套 RPC。下列同名函数覆盖前面的旧管道实现（PowerShell 后定义者生效）。
+# ============================================================================
+$script:ControlProcess=$null
+$script:ControlSequence=0
+$script:ControlReadTask=$null
+$script:ControlErrorDrain=$null
+$script:ControlLoaded=@{}
+$script:ControlStartedAt=$null
+
+function Stop-ControlServer {
+    $process=$script:ControlProcess
+    $script:ControlProcess=$null;$script:ControlReadTask=$null;$script:ControlLoaded=@{};$script:ControlStartedAt=$null
+    if(!$process){return}
+    try{
+        if(!$process.HasExited){
+            try{$process.StandardInput.Close()}catch{}
+            if(!$process.WaitForExit(2000)){$process.Kill();[void]$process.WaitForExit(1500)}
+        }
+    }catch{}
+    try{$process.Dispose()}catch{}
+}
+
+function Start-ControlServer {
+    Stop-ControlServer
+    $codex=Get-CodexExecutable
+    $process=[Diagnostics.Process]::new()
+    $process.StartInfo=[Diagnostics.ProcessStartInfo]::new($codex,'app-server')
+    $process.StartInfo.UseShellExecute=$false
+    $process.StartInfo.CreateNoWindow=$true
+    $process.StartInfo.RedirectStandardInput=$true
+    $process.StartInfo.RedirectStandardOutput=$true
+    $process.StartInfo.RedirectStandardError=$true
+    $process.StartInfo.StandardInputEncoding=$script:Utf8
+    $process.StartInfo.StandardOutputEncoding=$script:Utf8
+    $process.StartInfo.StandardErrorEncoding=$script:Utf8
+    [void]$process.Start()
+    $script:ControlProcess=$process
+    $script:ControlStartedAt=[DateTime]::UtcNow
+    # stderr 只排空，不落盘，避免把凭据或私有路径写进日志。
+    $script:ControlErrorDrain=$process.StandardError.ReadToEndAsync()
+    [void](Invoke-ControlRpc 'initialize' @{
+        clientInfo=@{name='quota_monitor_control';title='Quota monitor control';version='1.6.0'}
+        capabilities=@{experimentalApi=$true}
+    } 40)
+    $process.StandardInput.WriteLine('{"method":"initialized"}')
+}
+
+function Invoke-ControlRpc($Method,$Params,[int]$TimeoutSeconds=25) {
+    if(!$script:ControlProcess -or $script:ControlProcess.HasExited){Start-ControlServer}
+    $script:ControlSequence++
+    $id=$script:ControlSequence
+    $message=@{id=$id;method=$Method}
+    if($null -ne $Params){$message.params=$Params}
+    $script:ControlProcess.StandardInput.WriteLine(($message|ConvertTo-Json -Compress -Depth 30))
+    $deadline=[DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while($true){
+        if(!$script:ControlReadTask){$script:ControlReadTask=$script:ControlProcess.StandardOutput.ReadLineAsync()}
+        $remaining=[int]($deadline-[DateTime]::UtcNow).TotalMilliseconds
+        if($remaining -le 0 -or !$script:ControlReadTask.Wait($remaining)){Stop-ControlServer;throw ('Control RPC timeout: '+$Method)}
+        $line=$script:ControlReadTask.Result;$script:ControlReadTask=$null
+        if($null -eq $line){Stop-ControlServer;throw 'Codex control server closed.'}
+        $reply=$null
+        try{$reply=$line|ConvertFrom-Json -AsHashtable -Depth 60}catch{continue}
+        if($reply.id -eq $id){
+            if($reply.error){throw ('Control RPC {0}: {1}' -f $Method,$reply.error.message)}
+            return $reply.result
+        }
+    }
+}
+
+function Test-ManagedThread($Id) {
+    # 明确勾选的会话总是托管；"托管全部"只扩展到已登记过记录的会话，
+    # 避免因为显示全部就批量唤醒并接管历史聊天。
+    if($Id -in $script:ResumeThreadIds){return $true}
+    if($script:ResumeAll -and $script:Journal -and $script:Journal.threads -and $script:Journal.threads.ContainsKey($Id)){return $true}
+    return $false
+}
+
+function Ensure-ControlThread($Id) {
+    # 会话必须在同一 app-server 进程内加载后才有控制权（turn/interrupt、turn/start 都要求如此）。
+    if($script:ControlLoaded.ContainsKey($Id)){return $true}
+    $status=(Invoke-ControlRpc 'thread/read' @{threadId=$Id;includeTurns=$false} 20).thread.status
+    if($status.type -eq 'active'){throw 'thread-busy-elsewhere'}
+    try{
+        [void](Invoke-ControlRpc 'thread/resume' @{threadId=$Id;excludeTurns=$false} 60)
+    }catch{
+        $message=[string]$_.Exception.Message
+        # 桌面端正在持有该会话的写入锁时，外部进程无法接管；这属于平台限制，不是故障。
+        if($message -match 'writer lock|拒绝访问|os error 5|Access is denied'){throw 'thread-busy-elsewhere'}
+        if($message -match 'already loaded|已加载'){$script:ControlLoaded[$Id]=$true;return $true}
+        throw
+    }
+    $script:ControlLoaded[$Id]=$true
+    return $true
+}
+
+function ConvertTo-LegacySnapshot($Thread,$Goal) {
+    # 把 app-server 会话映射成旧状态机认识的快照形状，尽量不改编排逻辑。
+    $turns=@()
+    $items=$null
+    foreach($turn in @($Thread.turns)){
+        if(!$turn){continue}
+        $turns+=@{
+            turnId=[string]$turn.id
+            status=[string]$turn.status
+            error=$turn.error
+            startedAt=$turn.startedAt
+            completedAt=$turn.completedAt
+        }
+        if($turn.items){$items=@($turn.items)}
+    }
+    $latestMessage=$null
+    if($items){
+        foreach($item in $items){
+            if($item.type -eq 'userMessage' -and $item.id){$latestMessage=[string]$item.id;break}
+        }
+    }
+    $runtime=[string]$Thread.status.type
+    if(!$runtime){$runtime='notLoaded'}
+    return @{
+        id=[string]$Thread.id
+        hostId='local'
+        originator=[string]$Thread.originator
+        title=$(if($Thread.name){[string]$Thread.name}else{([string]$Thread.preview -split '\r?\n')[0]})
+        turns=$turns
+        turnHistory=$null
+        requests=@()
+        threadRuntimeStatus=@{type=$runtime}
+        threadGoal=$Goal
+        latestTurnStartMessageId=$latestMessage
+    }
+}
+
+function Read-ControlThread($Id,[bool]$WithTurns) {
+    $thread=(Invoke-ControlRpc 'thread/read' @{threadId=$Id;includeTurns=$WithTurns} 30).thread
+    if(!$thread){throw ('thread not found: '+$Id)}
+    $goal=$null
+    try{$goal=(Invoke-ControlRpc 'thread/goal/get' @{threadId=$Id} 15).goal}catch{$goal=$null}
+    return (ConvertTo-LegacySnapshot $thread $goal)
+}
+
+# ---- 覆盖旧管道实现 ----
+function Close-Ipc {
+    # 控制进程按轮次跨度长期存活，避免每轮重载会话丢失控制权；退出时由外层 finally 关闭。
+    $script:Pipe=$null
+}
+function Send-Ipc($Message) { throw 'Legacy IPC channel is no longer available.' }
+function Read-Ipc([DateTime]$Deadline) { throw 'Legacy IPC channel is no longer available.' }
+function Read-PipeBytes([int]$Length,[DateTime]$Deadline) { throw 'Legacy IPC channel is no longer available.' }
+function Connect-Ipc([switch]$WithoutOwner) {
+    if(!$script:ControlProcess -or $script:ControlProcess.HasExited){Start-ControlServer}
+    $script:Pipe=@{IsConnected=$true;Transport='app-server'}
+    $script:ClientId='app-server'
+    $script:OwnerId='app-server'
+}
+function Get-Snapshot {
+    if($ThreadId -eq 'all'){throw 'Get-Snapshot requires a single thread.'}
+    try{[void](Ensure-ControlThread $ThreadId)}
+    catch{
+        if($_.Exception.Message -eq 'thread-busy-elsewhere'){
+            return @{id=$ThreadId;hostId='local';originator='Codex Desktop';title=$null;turns=@();turnHistory=$null;requests=@();threadRuntimeStatus=@{type='desktopLocked'};threadGoal=$null;latestTurnStartMessageId=$null}
+        }
+        throw
+    }
+    return (Read-ControlThread $ThreadId $true)
+}
+function Invoke-Ipc($Method,$Params,[int]$Version,[int]$TimeoutSeconds=20,[string]$Target) {
+    switch($Method){
+        'thread-follower-interrupt-turn' {
+            $id=[string]$Params.conversationId
+            if(!$id){throw 'Invalid interrupt target.'}
+            $owned=$script:ControlLoaded.ContainsKey($id)
+            if($Params.expectedTurnId){
+                if($owned){
+                    [void](Invoke-ControlRpc 'turn/interrupt' @{threadId=$id;turnId=[string]$Params.expectedTurnId} $TimeoutSeconds)
+                    return @{resultType='success';result=@{interruptedTurnId=$Params.expectedTurnId;ok=$true}}
+                }
+                # 未接管的回合跑在桌面端进程里，外部无法直接中断；
+                # 若这是目标驱动的任务，先把 goal 置为停顿，阻断后续回合。
+                try{[void](Invoke-ControlRpc 'thread/goal/set' @{threadId=$id;status='paused'} 15)}catch{}
+                throw 'thread-pause-unavailable'
+            }
+            [void](Invoke-ControlRpc 'thread/goal/set' @{threadId=$id;status='paused'} $TimeoutSeconds)
+            $active=$null
+            if($owned){
+                $after=(Invoke-ControlRpc 'thread/read' @{threadId=$id;includeTurns=$true} 25).thread
+                foreach($turn in @($after.turns)){if($turn.status -eq 'inProgress'){$active=[string]$turn.id}}
+                if($active){try{[void](Invoke-ControlRpc 'turn/interrupt' @{threadId=$id;turnId=$active} 20)}catch{}}
+            }
+            return @{resultType='success';result=@{interruptedTurnId=$active;ok=$true}}
+        }
+        'thread-follower-start-turn' {
+            $id=[string]$Params.conversationId
+            $request=$Params.turnStart.request
+            if(!$id -or !$request){throw 'Invalid continuation request.'}
+            [void](Ensure-ControlThread $id)
+            $input=@()
+            foreach($item in @($request.input)){
+                if(!$item){continue}
+                $clean=@{type=[string]$item.type;text=[string]$item.text}
+                $input+=$clean
+            }
+            $params=@{threadId=$id;input=$input}
+            if($request.clientUserMessageId){$params.clientUserMessageId=[string]$request.clientUserMessageId}
+            $result=Invoke-ControlRpc 'turn/start' $params $TimeoutSeconds
+            return @{resultType='success';result=$result}
+        }
+        default { throw ('Unsupported control method: '+$Method) }
+    }
+}
+
 function Get-Turns($Snapshot) {
     $seen = @{}
     if ($Snapshot.turnHistory.kind -eq 'canonical') {
@@ -720,8 +949,8 @@ function Test-QuotaInterrupted($Snapshot) {
     if(!$latest.turnId -or !$Snapshot.latestTurnStartMessageId){return $false}
     return $Snapshot.threadGoal.status -eq 'usageLimited' -or ($latest.status -eq 'failed' -and ($latest.error.codexErrorInfo -eq 'usageLimitExceeded' -or $latest.error.codexErrorInfo.usageLimitExceeded))
 }
-function Get-QuotaWithAutoReset {
-    $live=Get-LiveQuota
+function Get-QuotaWithAutoReset($live) {
+    if($null -eq $live){$live=Get-LiveQuota}
     $script:Journal.accountId=$live.accountId
     $script:Journal.lastQuota=$live;$script:Journal.lastCheckedAt=[DateTimeOffset]::UtcNow.ToString('o')
     $script:Journal.resetStatus='自动使用已关闭'
@@ -896,44 +1125,38 @@ function Get-DesktopCatalog {
     return @{total=$total;ids=@($threads.Keys);chats=@($threads.Values | Sort-Object updatedAt -Descending)}
 }
 function Get-DesktopOwners($Ids) {
-    if(!$script:Pipe -or !$script:Pipe.IsConnected){Connect-Ipc -WithoutOwner}
+    if(!$script:ControlProcess -or $script:ControlProcess.HasExited){Start-ControlServer}
     $owners=@{}
-    # Batch discovery avoids waiting separately for hundreds of inactive historical chats.
-    for($offset=0;$offset -lt $Ids.Count;$offset+=100) {
-        $pending=@{}
-        foreach($id in $Ids[$offset..([Math]::Min($offset+99,$Ids.Count-1))]) {
-            $requestId=[guid]::NewGuid().ToString(); $pending[$requestId]=$id
-            Send-Ipc @{type='request';requestId=$requestId;sourceClientId=$script:ClientId;version=1;method='thread-owner-discovery';params=@{hostId='local';conversationId=$id};timeoutMs=4000}
-        }
-        $deadline=[DateTime]::UtcNow.AddSeconds(8)
-        while($pending.Count) {
-            $reply=Read-Ipc $deadline
-            if($reply.type -eq 'response' -and $reply.requestId -and $pending.ContainsKey($reply.requestId)) {
-                $id=$pending[$reply.requestId]; $pending.Remove($reply.requestId)
-                if($reply.resultType -eq 'success' -and $reply.handledByClientId){$owners[$id]=$reply.handledByClientId}
-                elseif($reply.error -ne 'no-client-found'){Write-Event 'owner-unavailable' @{id=$id;reason=$reply.error}}
-            }
-        }
-    }
+    # app-server 通道下没有“归属客户端发现”：所有会话都可由本进程按需接管。
+    foreach($id in @($Ids)){if($id){$owners[$id]='app-server'}}
     return $owners
 }
 function Get-DesktopSnapshots($Owners) {
-    $pending=@{}; $snapshots=@{}
-    foreach($id in $Owners.Keys) {
-        $pending[$id]=$true
-        Send-Ipc @{type='broadcast';sourceClientId=$script:ClientId;version=1;method='thread-stream-following-changed';targetClientIds=@($Owners[$id]);params=@{hostId='local';conversationId=$id;following=$true}}
-        $script:Subscriptions[$id]=$Owners[$id]
-    }
-    $deadline=[DateTime]::UtcNow.AddSeconds(20)
-    while($pending.Count) {
-        $message=Read-Ipc $deadline
-        $id=$message.params.conversationId
-        if($id -and $pending.ContainsKey($id) -and $message.method -eq 'thread-stream-state-changed' -and $message.params.change.type -eq 'snapshot') {
-            if($message.version -ne 11){throw 'Unsupported snapshot protocol version.'}
-            $snapshot=$message.params.change.conversationState
-            if($snapshot.id -ne $id){throw 'Snapshot identity mismatch.'}
-            $pending.Remove($id)
-            if($snapshot.hostId -eq 'local' -and $snapshot.originator -eq 'Codex Desktop'){$snapshots[$id]=$snapshot}
+    # 只有被托管（用户勾选）的会话才接管并读取真实状态；未托管会话保持历史目录条目，
+    # 避免为了显示状态去唤醒每一个历史聊天。
+    $snapshots=@{}
+    foreach($id in @($Owners.Keys)){
+        if(!(Test-ManagedThread $id)){continue}
+        $busy=$false
+        try{
+            try{[void](Ensure-ControlThread $id)}catch{if($_.Exception.Message -eq 'thread-busy-elsewhere'){$busy=$true}else{throw}}
+            if($busy){
+                # 桌面端占用该会话（持有写入锁或正在执行），外部只能观察，不能中断当前回合。
+                # goal 状态存在会话库里，读取与写入都不受写入锁限制。
+                $goal=$null
+                try{$goal=(Invoke-ControlRpc 'thread/goal/get' @{threadId=$id} 15).goal}catch{$goal=$null}
+                $snapshots[$id]=@{
+                    id=$id;hostId='local';originator='Codex Desktop';title=$null
+                    turns=@();turnHistory=$null;requests=@()
+                    threadRuntimeStatus=@{type='desktopLocked'}
+                    threadGoal=$goal;latestTurnStartMessageId=$null
+                }
+                continue
+            }
+            $snapshot=Read-ControlThread $id $true
+            if($snapshot){$snapshots[$id]=$snapshot}
+        }catch{
+            Write-Event 'snapshot-read-error' @{id=$id;error=$_.Exception.Message}
         }
     }
     return $snapshots
@@ -943,6 +1166,12 @@ function New-ThreadJournal($Id,$Version) {
 }
 function Get-ThreadRuntimeLabel($Snapshot) {
     if(!$Snapshot){return '未加载'}
+    if($Snapshot.threadRuntimeStatus.type -eq 'notLoaded'){return '未加载'}
+    if($Snapshot.threadRuntimeStatus.type -eq 'desktopLocked'){
+        if($Snapshot.threadGoal.status -eq 'active'){return '桌面端执行中'}
+        if($Snapshot.threadGoal.status -eq 'paused'){return '桌面端占用'}
+        return '桌面端占用'
+    }
     if(@($Snapshot.requests).Count){return '等待输入或审批'}
     if(Get-ActiveTurn $Snapshot){return '执行中'}
     if(Test-QuotaInterrupted $Snapshot){return '额度中断'}
@@ -1063,16 +1292,20 @@ function Start-AllMonitor {
             $fleet.appVersion=$version
             Read-ThreadCommands $fleet $version
             Write-Event 'checking-quota'
-            $live=Get-QuotaWithAutoReset;$fleet.accountId=$AccountId
+            $live=Get-LiveQuota
+            $fleet.accountId=$live.accountId
+            $fleet.lastCheckedAt=[DateTimeOffset]::UtcNow.ToString('o')
             $quota=Get-EffectiveQuota $live
             $fleet.lastLiveQuota=$live;$fleet.lastQuota=$quota
             Write-Event 'discovering-chats' @{remaining=$quota.remaining;weeklyText=$(if($null -eq $quota.weeklyRemaining){'暂时无法取得'}else{"$($quota.weeklyRemaining)%"})}
             $catalog=Get-DesktopCatalog
             Write-Event 'checking-owners' @{count=$catalog.ids.Count}
             $owners=Get-DesktopOwners $catalog.ids
-            Request-UnloadedThreads $fleet $catalog $owners $quota
-            Write-Event 'checking-task-state' @{count=$owners.Count}
+            Write-Event 'checking-task-state' @{count=@($owners.Keys|Where-Object {Test-ManagedThread $_}).Count}
             $snapshots=Get-DesktopSnapshots $owners
+            $live=Get-QuotaWithAutoReset $live
+            $quota=Get-EffectiveQuota $live
+            Request-UnloadedThreads $fleet $catalog $owners $quota
             $fleet.chats=@()
             foreach($chat in $catalog.chats){
                 $snapshot=$snapshots[$chat.id];$record=$fleet.threads[$chat.id]
@@ -1144,7 +1377,7 @@ function Start-AllMonitor {
                 if($isActive){$activeCount++}
                 if($current.threadGoal.status -eq 'active'){$goalCount++}elseif($isActive){$ordinaryActiveCount++}
             }
-            $fleet.counts=@{catalog=$catalog.total;desktopCatalog=$catalog.ids.Count;loaded=$snapshots.Count;active=$activeCount;ordinaryActive=$ordinaryActiveCount;goals=$goalCount;goalSkipped=0;otherMonitor=$busyCount;paused=@($fleet.threads.Values|Where-Object phase -eq 'paused').Count;needsAttention=@($fleet.threads.Values|Where-Object phase -eq 'needs_attention').Count}
+            $fleet.counts=@{catalog=$catalog.total;desktopCatalog=$catalog.ids.Count;loaded=@($snapshots.Values|Where-Object {$_.threadRuntimeStatus.type -ne 'notLoaded'}).Count;active=$activeCount;ordinaryActive=$ordinaryActiveCount;goals=$goalCount;goalSkipped=0;otherMonitor=$busyCount;paused=@($fleet.threads.Values|Where-Object phase -eq 'paused').Count;needsAttention=@($fleet.threads.Values|Where-Object phase -eq 'needs_attention').Count}
             $fleet.counts.autoResumePending=Get-AutoResumePendingCount $fleet.threads.Values
             $selectedIds=@($catalog.ids|Where-Object {if($script:ResumeAll){$_ -notin $script:ResumeExcludedThreadIds}else{$_ -in $script:ResumeThreadIds}})
             $managedRecords=@($fleet.threads.Values|Where-Object {$_.threadId -in $selectedIds})
@@ -1174,14 +1407,20 @@ function Start-AllMonitor {
                 })
                 $fleet.counts=@{catalog=$catalog.total;desktopCatalog=$catalog.ids.Count;loaded=0}
             }
-            Write-ConnectionStatus (Get-ConnectionProblem $readReason)
+            $problem=Get-ConnectionProblem $readReason
+            Write-ConnectionStatus $problem
             $script:CodexInstallation=$null
             $failures++;Write-Event 'all-read-error' @{error=$readReason;failures=$failures}
             $fleet.readFailureCount=$failures;$fleet.lastReadErrorAt=[DateTimeOffset]::UtcNow.ToString('o');$fleet.nextPollSeconds=[int][Math]::Min([Math]::Max(300,$PollSeconds),$PollSeconds*[Math]::Pow(2,[Math]::Min(4,$failures-1)))
             Close-Ipc;Stop-QuotaServer
             foreach($record in $fleet.threads.Values){$record.recoverySeenAt=$null}
+            $controlUnavailable=$problem.code -in @('control-unavailable','incompatible')
+            if($controlUnavailable){$fleet.resetStatus='任务控制不可用，暂不使用重置卡'}
             Save-Journal
-            if($readReason -match 'identity mismatch|Unsupported|request-version-mismatch|Invalid simulated|Real quota is insufficient|requires explicit' -or (Test-FailureLimitReached $failures)){Set-Phase 'needs_attention' @{reason=$readReason};break}
+            if(!$controlUnavailable -and ($readReason -match 'identity mismatch|Unsupported|Invalid simulated|Real quota is insufficient|requires explicit' -or (Test-FailureLimitReached $failures))){
+                Set-Phase 'needs_attention' @{reason=$readReason}
+                break
+            }
             if($Once){break}
             $delay=$fleet.nextPollSeconds
         }
@@ -1380,7 +1619,7 @@ try {
         [ordered]@{desktopVersion=(Get-DesktopVersion);accountId=$quota.accountId;quota=$quota;threadId=$ThreadId;runtime=$after.threadRuntimeStatus;activeTurnId=$active.turnId;noopInterrupt=$reply.result;sameActiveTurn=((Get-ActiveTurn $after).turnId -eq $active.turnId)} | ConvertTo-Json -Depth 10
     } else { Start-Monitor }
 } finally {
-    Close-Ipc; Stop-QuotaServer
+    Close-Ipc; Stop-QuotaServer; Stop-ControlServer
     if($lock){$lock.Dispose()}
     if($ownsThreadMutex){$threadMutex.ReleaseMutex()}
     if($threadMutex){$threadMutex.Dispose()}

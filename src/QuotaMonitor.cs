@@ -359,7 +359,12 @@ partial class MonitorWindow : Form {
         }
     }
     void UpdateStatusPanel(){
-        bool running=WorkerRunning()&&!stopRequested;DateTime sampled;bool fresh=lastState!=null&&DateTime.TryParse(Str(Get(lastState,"lastCheckedAt")),out sampled)&&sampled.ToUniversalTime()>=startedAt.ToUniversalTime()&&(DateTime.UtcNow-sampled.ToUniversalTime()).TotalSeconds<Math.Max(90,config.pollSeconds+30)&&Convert.ToInt32(Get(lastState,"readFailureCount"))==0;
+        bool running=WorkerRunning()&&!stopRequested;
+        DateTime sampled;
+        bool quotaFresh=lastState!=null && DateTime.TryParse(Str(Get(lastState,"lastCheckedAt")),out sampled) &&
+            sampled.ToUniversalTime()>=startedAt.ToUniversalTime() &&
+            (DateTime.UtcNow-sampled.ToUniversalTime()).TotalSeconds<Math.Max(90,Convert.ToInt32(Get(lastState,"nextPollSeconds") ?? config.pollSeconds)+30);
+        bool fresh=quotaFresh && Convert.ToInt32(Get(lastState,"readFailureCount"))==0;
         connectionState.Text=running?(fresh?"● 已连接 Codex":"○ 等待客户端"):"○ 尚未检查";connectionState.ForeColor=running&&fresh?Theme.Green:Theme.Muted;
         monitorState.Text=running?(fresh?(config.observeOnly?"只读观察":"● 保护中"):"等待连接"):exiting?"正在退出":stopRequested?"保护未开启":"等待自动重连";monitorState.ForeColor=running&&fresh?Theme.Green:Theme.Muted;
         protectionStatus.Text=running?(fresh?(config.observeOnly?"● 只读观察":"● 额度保护中"):"● 等待连接"):exiting?"正在退出":stopRequested?"● 保护未开启":"● 自动重连中";protectionStatus.ForeColor=running&&fresh?Theme.Green:Theme.Muted;
@@ -371,14 +376,16 @@ partial class MonitorWindow : Form {
             connectionState.Text = connectionCode == "codex-missing" ? "○ 未找到 Codex" :
                 connectionCode == "location-invalid" ? "○ 位置不可用" :
                 connectionCode == "incompatible" ? "○ 版本不兼容" :
+                connectionCode == "control-unavailable" ? "○ 控制接口不可用" :
                 connectionCode == "login-required" ? "○ 需要登录" : "○ 尚未连接";
             connectionState.ForeColor = Theme.Muted;
             bool blocked = connectionCode == "incompatible" || connectionCode == "identity-mismatch";
-            monitorState.Text = blocked ? "保护已停止" : "等待连接";
-            protectionStatus.Text = blocked ? "● 保护已停止" : "● 等待连接";
+            bool degraded = connectionCode == "control-unavailable" || connectionCode == "incompatible";
+            monitorState.Text = degraded ? "仅查看 · 保护暂停" : blocked ? "保护已停止" : "等待连接";
+            protectionStatus.Text = degraded ? "● 仅查看" : blocked ? "● 保护已停止" : "● 等待连接";
             monitorState.ForeColor = protectionStatus.ForeColor = Theme.Muted;
-            quotaFreshState.Text = "上次记录 · 待刷新";
-            quotaFreshState.ForeColor = Color.FromArgb(210,137,52);
+            quotaFreshState.Text = degraded && quotaFresh ? "额度已更新" : "上次记录 · 待刷新";
+            quotaFreshState.ForeColor = degraded && quotaFresh ? Theme.Green : Color.FromArgb(210,137,52);
             freshness.Text = connectionMessage;
             freshness.ForeColor = Color.FromArgb(185,61,41);
         }
@@ -492,7 +499,7 @@ partial class MonitorWindow : Form {
     }
     void KeepProtectionRunning() {
         if(exiting || stopRequested || smokeTest || WorkerRunning() || DateTime.UtcNow<nextProtectionRestart)return;
-        if(connectionCode=="incompatible" || connectionCode=="identity-mismatch")return;
+        if(connectionCode=="identity-mismatch")return;
         StartWorker();
     }
     void StartWorker(bool manual=false) {
@@ -556,6 +563,11 @@ partial class MonitorWindow : Form {
         if(chats.CurrentRow==null){ShowActionFeedback("请先选择一个任务。");return;}
         if(observe.Checked){ShowActionFeedback("只读观察模式不操作任务，请先关闭只读观察。");return;}
         if(stopRequested && WorkerRunning()){ShowActionFeedback("后台正在停止，请等待退出后再继续任务。");return;}
+        if ((action == "Start" || action == "Pause") &&
+            (connectionCode == "control-unavailable" || connectionCode == "incompatible")) {
+            ShowActionFeedback("Codex 任务控制暂不可用，本次操作未提交。");
+            return;
+        }
         string id=Str(chats.CurrentRow.Tag),title=Str(chats.CurrentRow.Cells[1].Value);
         string actionKey=id+"|"+action;DateTime submitted;
         if(recentActions.TryGetValue(actionKey,out submitted) && DateTime.UtcNow-submitted<TimeSpan.FromSeconds(3)){ShowActionFeedback("操作已登记，请稍候。");return;}

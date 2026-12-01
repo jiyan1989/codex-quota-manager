@@ -14,7 +14,7 @@
 
 **Pause selected Codex chats before their quota runs low, resume them when quota recovers, and preserve a weekly quota reserve.**
 
-A local Windows companion for Codex Desktop. Select existing chats to manage; no new chat or separate “start monitoring” action is required. Current release: **v1.5.6**. The application interface is currently in Chinese; this is the English documentation.
+A local Windows companion for Codex Desktop. Select existing chats to manage; no new chat or separate “start monitoring” action is required. Current release: **v1.6.0**. The application interface is currently in Chinese; this is the English documentation.
 
 [Download](https://github.com/jiyan1989/codex-quota-manager/releases/latest) · [Quick start](#quick-start) · [Quota rules](#quota-rules) · [Release notes](https://github.com/jiyan1989/codex-quota-manager/releases)
 
@@ -74,6 +74,24 @@ These images contain fictional chats and quota values, with no real account data
 - **Close the window:** when tray background operation is enabled, the X hides the window while protection continues.
 
 Disabling automatic resume does not disable protective pausing. Manual resume remains available. Read-only observation mode displays status without controlling chats.
+
+## New in v1.6.0
+
+Codex Desktop 26.1120 removed the legacy `codex-ipc` named pipe and its conversation protocol,
+which left v1.5.x permanently reporting “Codex task control interface not detected” while quota
+and the task list stopped refreshing. v1.6.0 moves the control layer to the official
+`codex app-server` JSON-RPC:
+
+- Quota via `account/rateLimits/read`; task catalog via `thread/list`
+- Task state: selected chats are loaded and taken over locally, no private desktop channel needed
+- Pause via `turn/interrupt`, resume via `turn/start`, goal-driven soft pause via `thread/goal/set`
+- Also fixes a retry gap when reading state files concurrently (`File.Replace` briefly removes the target)
+
+**Limits**: a turn currently running in the desktop app cannot be interrupted from outside, because
+the client holds the per-thread writer lock; such chats show as “desktop in use” until they finish.
+Unselected chats are not polled and appear as “not loaded”. 193 isolated checks and a real read-only
+run pass locally (quota, 168-chat catalog, idle-chat takeover); a full unattended resume across a real
+quota cycle still needs live verification.
 
 ## New in v1.5.4
 

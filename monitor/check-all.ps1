@@ -118,4 +118,35 @@ Check-ReadRetry 3 @('fail','fail','fail','fail','fail') 3 3 'needs_attention'
 Write-Host 'PASS configured threshold stops fleet monitoring after exactly three failed reads'
 Check-ReadRetry 2 @('fail','ok','fail','fail','ok') 4 2 'needs_attention'
 Write-Host 'PASS a successful query resets the consecutive failure threshold before later errors'
+
+# A client upgrade can remove the control channel while its catalog still works.
+$script:RunDirectory=Join-Path $script:TestRoot ([guid]::NewGuid().ToString())
+[void][IO.Directory]::CreateDirectory($script:RunDirectory)
+$script:SettingsPath=$null
+$script:ControlProbe=0
+function Get-LiveQuota {return @{accountId=$AccountId;remaining=50;weeklyRemaining=50;allowed=$true;simulated=$true}}
+function Get-DesktopCatalog {
+    return @{total=1;ids=@($script:TestIds[0]);chats=@(@{id=$script:TestIds[0];title='Visible during outage';cwd='fixture'})}
+}
+function Get-DesktopOwners {
+    $script:ControlProbe++
+    if($script:ControlProbe -eq 1){throw 'Desktop control endpoint unavailable.'}
+    if($script:ControlProbe -eq 2){throw 'Unsupported snapshot protocol version.'}
+    return @{}
+}
+function Wait-Poll($seconds) {
+    $state=Read-Json (Join-Path $script:RunDirectory 'state.json')
+    if($script:ControlProbe -le 2){
+        $expected=@('control-unavailable','incompatible')[$script:ControlProbe-1]
+        if($state.connectionStatus.code -ne $expected -or $state.chats[0].runtime -ne '状态未确认' -or $state.lastQuota.remaining -ne 50 -or $state.resetStatus -notmatch '暂不使用'){
+            throw 'Degraded desktop control must preserve visibility and suspend automation.'
+        }
+    } elseif($state.connectionStatus.code -ne 'connected' -or $state.readFailureCount -ne 0){
+        throw 'Recovered control endpoint failed to clear degradation.'
+    }
+    return $script:ControlProbe -lt 3
+}
+Start-AllMonitor
+if($script:ControlProbe -ne 3){throw 'Control probes must retry until recovery.'}
+Write-Host 'PASS missing and incompatible desktop control preserve catalog and recover automatically'
 Write-Host 'All-chat coordination checks passed (mocked client and quota; no real chats controlled).'
