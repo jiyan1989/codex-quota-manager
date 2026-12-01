@@ -90,7 +90,7 @@ and the task list stopped refreshing. v1.6.0 moves the control layer to the offi
 **Limits**: a turn currently running in the desktop app cannot be interrupted from outside, because
 the client holds the per-thread writer lock; such chats show as “desktop in use” until they finish.
 Unselected chats are not polled and appear as “not loaded”. 193 isolated checks and a real read-only
-run pass locally (quota, 168-chat catalog, idle-chat takeover); a full unattended resume across a real
+run pass locally (quota, task catalog, idle-chat takeover); a full unattended resume across a real
 quota cycle still needs live verification.
 
 ## New in v1.5.4
