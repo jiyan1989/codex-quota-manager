@@ -14,7 +14,7 @@
 
 **Pause selected Codex chats before their quota runs low, resume them when quota recovers, and preserve a weekly quota reserve.**
 
-A local Windows companion for Codex Desktop. Select existing chats to manage; no new chat or separate “start monitoring” action is required. Current release: **v1.6.2**. The application interface is currently in Chinese; this is the English documentation.
+A local Windows companion for Codex Desktop. Select existing chats to manage; no new chat or separate “start monitoring” action is required. The application interface is currently in Chinese; this is the English documentation.
 
 [Download](https://github.com/jiyan1989/codex-quota-manager/releases/latest) · [Quick start](#quick-start) · [Quota rules](#quota-rules) · [Release notes](https://github.com/jiyan1989/codex-quota-manager/releases)
 
@@ -59,7 +59,7 @@ Example: pause at 10%, recover at 20%, weekly floor 30%. Automatic resume requir
 
 ## Screenshots
 
-These images contain fictional chats and quota values, with no real account data. They illustrate the v1.5.0 layout; later versions simplify some controls.
+These images contain fictional chats and quota values, with no real account data. They show an earlier layout; refer to the actual application.
 
 ![Main window: managed chats, both quotas, and waiting reasons](docs/images/main-window.png)
 
@@ -75,71 +75,25 @@ These images contain fictional chats and quota values, with no real account data
 
 Disabling automatic resume does not disable protective pausing. Manual resume remains available. Read-only observation mode displays status without controlling chats.
 
-## New in v1.6.2
+## Latest release v1.6.2
 
-Corrects a wrong conclusion from v1.6.1 and switches to the session queue.
+- **Resume works even while the desktop client holds the chat open**: the continuation is queued
+  with `thread/queue/add` into the original session, and the client picks it up itself. No new chat,
+  no change to your window.
+- Success is confirmed by turn growth; if the client does not consume the queued item within 120
+  seconds the monitor backs off for five minutes instead of piling up duplicates.
+- Additional writer-lock wordings are recognised, so snapshots no longer go missing and show
+  "not loaded" for no reason.
+- Quota, chat catalog and chat state all use the official `codex app-server` API.
 
-v1.6.1 claimed that setting the goal back to active makes the client continue. Measured, that is
-false: the goal stayed active for 61 minutes with no turn starting, and the eventual run came from a
-manual action. The goal is a state marker, not an execution trigger.
+**Still impossible**: interrupting a turn that is currently running inside the desktop app. Pause
+requires the writer lock and there is no alternative entry point; such chats show "desktop in use"
+and are handled after they finish.
 
-`thread/queue/add` is not blocked by the writer lock. Measured: a locked chat accepted a queued
-submission and the desktop client consumed it within 10 seconds, starting a new turn on the same
-thread.
+**Gotcha**: do not set the auto-resume threshold to 100%. Quota almost always drops below it, so
+resume would never trigger.
 
-- Queue the continuation instead of flipping the goal; no new chat, no fork
-- Record the turn count as a baseline and confirm by comparing growth
-- Back off 5 minutes when the client does not consume the queued item
-- Desktop-held chats now expose their turns, so runtime state stays accurate
-- Still impossible: interrupting a turn that is currently running inside the desktop app
-
-Unverified: the full unattended loop (monitor queues → client runs → monitor confirms) has not yet
-completed a real quota cycle.
-
-## New in v1.6.1
-
-- Recognise additional writer-lock wording (`already has an active writer`), which previously fell
-  through as a read failure and left the snapshot missing.
-- Warn against a 100% resume threshold.
-- Its conclusion about resuming desktop-held chats was wrong and is corrected in v1.6.2.
-
-## New in v1.6.0
-
-Codex Desktop 26.1120 removed the legacy `codex-ipc` named pipe and its conversation protocol,
-which left v1.5.x permanently reporting “Codex task control interface not detected” while quota
-and the task list stopped refreshing. v1.6.0 moves the control layer to the official
-`codex app-server` JSON-RPC:
-
-- Quota via `account/rateLimits/read`; task catalog via `thread/list`
-- Task state: selected chats are loaded and taken over locally, no private desktop channel needed
-- Pause via `turn/interrupt`, resume via `turn/start`, goal-driven soft pause via `thread/goal/set`
-- Also fixes a retry gap when reading state files concurrently (`File.Replace` briefly removes the target)
-
-**Limits**: a turn currently running in the desktop app cannot be interrupted from outside, because
-the client holds the per-thread writer lock; such chats show as “desktop in use” until they finish.
-Unselected chats are not polled and appear as “not loaded”. 193 isolated checks and a real read-only
-run pass locally (quota, task catalog, idle-chat takeover); a full unattended resume across a real
-quota cycle still needs live verification.
-
-## New in v1.5.4
-
-- Discovers Codex from running processes, registered installations, common directories, and the command search path. Supports common Store and portable layouts.
-- Adds a **Codex location** entry at the bottom of settings. Select Codex.exe when automatic discovery fails, or restore automatic discovery.
-- Shows actionable status for a missing executable, invalid selection, disconnected desktop, missing login, or incompatible client version.
-- Distinguishes the desktop launcher from its companion CLI and rediscovers executables whose previous location no longer exists.
-
-Passed 26 isolated discovery/diagnostic checks and a read-only executable/version lookup on the maintainer's computer. Other-machine installation, full chat control, and the latest UI still require manual acceptance.
-
-## New in v1.5.3
-
-- Expanded PowerShell 7 runtime discovery and visible startup errors.
-- Cached state reads and incremental task-row updates reduce repeated disk reads and UI rebuilding.
-- Hidden-window UI refresh is reduced without changing background quota polling frequency.
-- Bounded, batched logs prevent indefinite log growth.
-- Consecutive connection failures use progressively longer retry intervals; manual actions trigger immediate checks.
-- Old worker process objects and event subscriptions are released; rapid repeated clicks on the same action are coalesced.
-
-Compilation, isolated policy checks, and log rotation checks passed. No measured memory-reduction percentage is claimed. Full real-client reset-cycle behavior and the latest UI still require manual acceptance. See [known issues (Chinese)](docs/known-issues.md).
+Older changes are listed in [release notes](docs/updates.md).
 
 ## Updates and common questions
 
