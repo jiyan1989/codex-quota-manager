@@ -14,7 +14,7 @@
 
 **Pause selected Codex chats before their quota runs low, resume them when quota recovers, and preserve a weekly quota reserve.**
 
-A local Windows companion for Codex Desktop. Select existing chats to manage; no new chat or separate “start monitoring” action is required. Current release: **v1.6.0**. The application interface is currently in Chinese; this is the English documentation.
+A local Windows companion for Codex Desktop. Select existing chats to manage; no new chat or separate “start monitoring” action is required. Current release: **v1.6.2**. The application interface is currently in Chinese; this is the English documentation.
 
 [Download](https://github.com/jiyan1989/codex-quota-manager/releases/latest) · [Quick start](#quick-start) · [Quota rules](#quota-rules) · [Release notes](https://github.com/jiyan1989/codex-quota-manager/releases)
 
@@ -74,6 +74,34 @@ These images contain fictional chats and quota values, with no real account data
 - **Close the window:** when tray background operation is enabled, the X hides the window while protection continues.
 
 Disabling automatic resume does not disable protective pausing. Manual resume remains available. Read-only observation mode displays status without controlling chats.
+
+## New in v1.6.2
+
+Corrects a wrong conclusion from v1.6.1 and switches to the session queue.
+
+v1.6.1 claimed that setting the goal back to active makes the client continue. Measured, that is
+false: the goal stayed active for 61 minutes with no turn starting, and the eventual run came from a
+manual action. The goal is a state marker, not an execution trigger.
+
+`thread/queue/add` is not blocked by the writer lock. Measured: a locked chat accepted a queued
+submission and the desktop client consumed it within 10 seconds, starting a new turn on the same
+thread.
+
+- Queue the continuation instead of flipping the goal; no new chat, no fork
+- Record the turn count as a baseline and confirm by comparing growth
+- Back off 5 minutes when the client does not consume the queued item
+- Desktop-held chats now expose their turns, so runtime state stays accurate
+- Still impossible: interrupting a turn that is currently running inside the desktop app
+
+Unverified: the full unattended loop (monitor queues → client runs → monitor confirms) has not yet
+completed a real quota cycle.
+
+## New in v1.6.1
+
+- Recognise additional writer-lock wording (`already has an active writer`), which previously fell
+  through as a read failure and left the snapshot missing.
+- Warn against a 100% resume threshold.
+- Its conclusion about resuming desktop-held chats was wrong and is corrected in v1.6.2.
 
 ## New in v1.6.0
 
