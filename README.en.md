@@ -75,23 +75,23 @@ These images contain fictional chats and quota values, with no real account data
 
 Disabling automatic resume does not disable protective pausing. Manual resume remains available. Read-only observation mode displays status without controlling chats.
 
-## Latest release v1.6.2
+## Latest release v1.6.4
 
-- **Resume works even while the desktop client holds the chat open**: the continuation is queued
-  with `thread/queue/add` into the original session, and the client picks it up itself. No new chat,
-  no change to your window.
-- Success is confirmed by turn growth; if the client does not consume the queued item within 120
-  seconds the monitor backs off for five minutes instead of piling up duplicates.
-- Additional writer-lock wordings are recognised, so snapshots no longer go missing and show
-  "not loaded" for no reason.
+- **Fixes a crash loop**: reading a chat with a long history used to expand the whole history at once
+  (one chat asked for ~834 MB and aborted the process). Turns are now paged — the same chat dropped
+  from hundreds of MB to about 10 KB.
+- **"Unmanaged" is now distinct from "not loaded"**: chats you did not select no longer look broken.
+- **"Needs attention" states its reason** instead of a bare four-word label.
+- **Stale background processes are cleaned at startup**: a forcefully killed run used to leave an
+  orphan holding the mutex, freezing the UI on old data.
+- **Resume works while the desktop client holds the chat open**: the continuation is queued with
+  `thread/queue/add` into the original session and the client picks it up itself.
 - Quota, chat catalog and chat state all use the official `codex app-server` API.
 
 **Still impossible**: interrupting a turn that is currently running inside the desktop app. Pause
-requires the writer lock and there is no alternative entry point; such chats show "desktop in use"
-and are handled after they finish.
+requires the writer lock and there is no alternative entry point.
 
-**Gotcha**: do not set the auto-resume threshold to 100%. Quota almost always drops below it, so
-resume would never trigger.
+**Gotcha**: do not set the auto-resume threshold to 100%.
 
 Older changes are listed in [release notes](docs/updates.md).
 

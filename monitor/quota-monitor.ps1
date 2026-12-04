@@ -174,9 +174,24 @@ function Get-LayeredRecoveryWaitReason($State,$Snapshot,$Quota){
     return '正在核实额度与原任务，符合条件后继续'
 }
 function Get-RecoveryWaitReason($State,$Snapshot,$Quota) {
+    if($State.phase -eq 'needs_attention'){
+        # 之前这里返回空串，界面上只剩“需要排查”，看不出到底卡在哪。
+        $map=@{
+            'goal-resume-not-confirmed'='目标恢复未确认，已停止自动处理；请到该聊天里确认目标状态'
+            'resume-outcome-unknown-no-resend'='没确认到继续请求的结果，为避免重复执行已停止自动处理'
+            'pause-not-confirmed'='暂停请求没有确认成功，已停止自动处理'
+            'server-quota-rejected'='上次续跑已送达，Codex 因额度限制拒绝执行；需要时可手动继续'
+            'thread-busy-elsewhere'='该聊天被 Codex 客户端占用，外部无法接手；请关闭它再让管家处理'
+        }
+        if($State.reason -and $map.ContainsKey([string]$State.reason)){return $map[[string]$State.reason]}
+        return '自动处理已停止，需要处理后才能继续'
+    }
+    if($State.phase -eq 'resume_submitting'){return '续跑请求已登记，正在核对原聊天的执行回执'}
+    if($State.phase -eq 'pause_pending'){return '暂停请求已发出，等待当前回合结束并确认'}
+    if($Snapshot.threadRuntimeStatus.type -eq 'desktopLocked' -and (Get-ActiveTurn $Snapshot) -and (Test-QuotaPause $Quota)){return '已到暂停线；此回合由 Codex 桌面端执行，管家无法直接中断'}
     if($State.phase -notin @('paused','queued','held')){return ''}
     if($State.manualHold){return '手动暂停；需右键开始或登记自动继续'}
-    if($Snapshot -and $Snapshot.threadRuntimeStatus.type -eq 'desktopLocked' -and $Quota.allowed -and (Test-ManagedQuotaReady $Quota $State)){return '该聊天在 Codex 里开着；续跑指令会排进它的会话队列，由客户端取走执行'}
+    if($State.rejectedQuota -and !$State.manualStart -and !(Test-ManagedQuotaReady $Quota $State)){return '上次续跑被服务端限额拒绝，等待额度刷新并达到恢复线'}
     if($script:QuotaBasis -eq 'layered'){return Get-LayeredRecoveryWaitReason $State $Snapshot $Quota}
     if(!$Snapshot){return '等待客户端加载聊天'}
     if($Mode -eq 'Monitor' -or $script:ObserveOnly){return '只读观察，不提交继续请求'}
@@ -218,6 +233,7 @@ function Get-ChineseReason($Reason) {
         'Codex control server closed|Control RPC timeout' { return '与 Codex 控制进程的连接已断开或超时，正在自动重连。' }
         'Codex desktop is not connected' { return 'Codex 桌面客户端未连接，请打开并登录后点击刷新。' }
         'resume-outcome-unknown-no-resend' { return '没有确认到继续请求的结果。为避免重复执行，已停止自动处理；请先查看聊天当前进度。' }
+        'server-quota-rejected' { return 'Codex 已收到上次续跑请求，但该回合因额度限制失败。' }
         'pause-not-confirmed' { return '客户端尚未确认暂停结果，请查看聊天是否仍在执行。' }
         'user-or-another-client-started-new-work|turn-changed-before-interrupt' { return '你或其他客户端已经改变了任务进度，本次旧任务的自动恢复已取消。' }
         'goal-changed|goal-state-changed' { return '目标已被修改、取消或手动接管，旧目标的自动恢复已取消。' }
@@ -391,6 +407,7 @@ function Write-Event($Name, $Details = @{}) {
 }
 function Set-Phase($Phase, $Details = @{}) {
     $script:Journal.phase = $Phase
+    $script:Journal.reason = $Details.reason
     Save-Journal
     Write-Event $Phase $Details
 }
@@ -545,6 +562,17 @@ $script:ControlErrorDrain=$null
 $script:ControlLoaded=@{}
 $script:ControlStartedAt=$null
 
+function Close-ControlIfIdle {
+    # 没有在飞的强制动作时，主动交还会话写入锁：否则 Codex 客户端打开这条聊天
+    # 会提示“已在另一个应用中打开”，用户就被自己选的管家挡住了。
+    if(!$script:ControlProcess -or $script:ControlProcess.HasExited){return}
+    if($script:Journal -and $script:Journal.threads){
+        foreach($rec in $script:Journal.threads.Values){
+            if($rec.phase -in @('resume_submitting','pause_pending','resumed')){return}
+        }
+    }
+    Stop-ControlServer
+}
 function Stop-ControlServer {
     $process=$script:ControlProcess
     $script:ControlProcess=$null;$script:ControlReadTask=$null;$script:ControlLoaded=@{};$script:ControlStartedAt=$null
@@ -620,7 +648,7 @@ function Ensure-ControlThread($Id) {
     $status=(Invoke-ControlRpc 'thread/read' @{threadId=$Id;includeTurns=$false} 20).thread.status
     if($status.type -eq 'active'){throw 'thread-busy-elsewhere'}
     try{
-        [void](Invoke-ControlRpc 'thread/resume' @{threadId=$Id;excludeTurns=$false} 60)
+        [void](Invoke-ControlRpc 'thread/resume' @{threadId=$Id;excludeTurns=$true} 60)
     }catch{
         $message=[string]$_.Exception.Message
         # 桌面端正在持有该会话的写入锁时，外部进程无法接管；这属于平台限制，不是故障。
@@ -647,6 +675,7 @@ function ConvertTo-LegacySnapshot($Thread,$Goal) {
             error=$turn.error
             startedAt=$turn.startedAt
             completedAt=$turn.completedAt
+            clientMessageIds=@(foreach($item in $turn.items){if($item.type -eq 'userMessage' -and $item.clientId){[string]$item.clientId}})
         }
         if($turn.items){$items=@($turn.items)}
     }
@@ -673,11 +702,22 @@ function ConvertTo-LegacySnapshot($Thread,$Goal) {
     }
 }
 
+function Get-RecentTurns($Id,[int]$Limit=5) {
+    # 整包读回合会把历史很大的会话一次性展开：实测某条会话因此要申请约 834 MB
+    # 内存并直接崩掉 app-server。改成只取最近几轮，且只要摘要。
+    $page=Invoke-ControlRpc 'thread/turns/list' @{threadId=$Id;limit=$Limit;sortDirection='desc';itemsView='summary'} 30
+    if($null -eq $page.data){throw 'Unsupported snapshot: missing turn page.'}
+    $recent=@($page.data)
+    [array]::Reverse($recent)
+    return $recent
+}
 function Read-ControlThread($Id,[bool]$WithTurns) {
-    $thread=(Invoke-ControlRpc 'thread/read' @{threadId=$Id;includeTurns=$WithTurns} 30).thread
+    # 永远不带 turns 读整包，回合单独用分页接口取。
+    $thread=(Invoke-ControlRpc 'thread/read' @{threadId=$Id;includeTurns=$false} 30).thread
     if(!$thread){throw ('thread not found: '+$Id)}
+    if($WithTurns){$thread.turns=Get-RecentTurns $Id 5}
     $goal=$null
-    try{$goal=(Invoke-ControlRpc 'thread/goal/get' @{threadId=$Id} 15).goal}catch{$goal=$null}
+    $goal=(Invoke-ControlRpc 'thread/goal/get' @{threadId=$Id} 15).goal
     return (ConvertTo-LegacySnapshot $thread $goal)
 }
 
@@ -700,7 +740,9 @@ function Get-Snapshot {
     try{[void](Ensure-ControlThread $ThreadId)}
     catch{
         if($_.Exception.Message -eq 'thread-busy-elsewhere'){
-            return @{id=$ThreadId;hostId='local';originator='Codex Desktop';title=$null;turns=@();turnHistory=$null;requests=@();threadRuntimeStatus=@{type='desktopLocked'};threadGoal=$null;latestTurnStartMessageId=$null}
+            $snapshot=Read-ControlThread $ThreadId $true
+            $snapshot.threadRuntimeStatus=@{type='desktopLocked'}
+            return $snapshot
         }
         throw
     }
@@ -719,13 +761,12 @@ function Invoke-Ipc($Method,$Params,[int]$Version,[int]$TimeoutSeconds=20,[strin
                 }
                 # 未接管的回合跑在桌面端进程里，外部无法直接中断；
                 # 若这是目标驱动的任务，先把 goal 置为停顿，阻断后续回合。
-                try{[void](Invoke-ControlRpc 'thread/goal/set' @{threadId=$id;status='paused'} 15)}catch{}
                 throw 'thread-pause-unavailable'
             }
             [void](Invoke-ControlRpc 'thread/goal/set' @{threadId=$id;status='paused'} $TimeoutSeconds)
             $active=$null
             if($owned){
-                $after=(Invoke-ControlRpc 'thread/read' @{threadId=$id;includeTurns=$true} 25).thread
+                $after=@{turns=(Get-RecentTurns $id 5)}
                 foreach($turn in @($after.turns)){if($turn.status -eq 'inProgress'){$active=[string]$turn.id}}
                 if($active){try{[void](Invoke-ControlRpc 'turn/interrupt' @{threadId=$id;turnId=$active} 20)}catch{}}
             }
@@ -1020,7 +1061,39 @@ function Get-EffectiveQuota($Live) {
 function Test-SameGoal($Goal,$Saved) {
     return $null -ne $Goal -and $null -ne $Saved -and $Goal.createdAt -eq $Saved.createdAt -and $Goal.objective -eq $Saved.objective -and $Goal.tokenBudget -eq $Saved.tokenBudget
 }
+function Find-ResumeTurn($State,$Snapshot) {
+    if(!$State.resumeMessageId){return}
+    $turns=@(Get-Turns $Snapshot)
+    foreach($turn in $turns){
+        if($State.resumeMessageId -in $turn.clientMessageIds -or ($State.submittedTurnId -and $turn.turnId -eq $State.submittedTurnId)){return $turn}
+    }
+    # Older snapshots supplied the client identifier directly as the latest message.
+    if($turns.Count -and $Snapshot.latestTurnStartMessageId -eq $State.resumeMessageId -and $turns[-1].turnId -ne $State.pausedTurnId){return $turns[-1]}
+}
+function Find-QueuedResume($Id,$ClientId) {
+    if(!$ClientId){return}
+    $cursor=$null;$seen=@{}
+    do{
+        $page=Invoke-ControlRpc 'thread/queue/list' @{threadId=$Id;cursor=$cursor;limit=100} 20
+        if($null -eq $page.data){throw 'Unsupported snapshot: missing queue page.'}
+        foreach($item in $page.data){if($item.clientUserMessageId -eq $ClientId){return $item}}
+        $cursor=$page.nextCursor
+        if($cursor){
+            if($seen.ContainsKey($cursor)){throw 'Repeated queue cursor.'}
+            $seen[$cursor]=$true
+        }
+    }while($cursor)
+}
+function Test-TurnQuotaError($Turn) {
+    return $Turn.status -eq 'failed' -and ($Turn.error.codexErrorInfo -eq 'usageLimitExceeded' -or $Turn.error.codexErrorInfo.usageLimitExceeded)
+}
 function Test-ManagedQuotaReady($Quota,$State=$null) {
+    $rejected=$State.rejectedQuota
+    if($rejected -and !$State.manualStart){
+        $five=$script:QuotaBasis -ne 'weekly' -and ($Quota.remaining -gt $rejected.remaining -or ($rejected.resetsAt -and $Quota.resetsAt -gt $rejected.resetsAt))
+        $week=$script:QuotaBasis -ne 'fiveHour' -and ($Quota.weeklyRemaining -gt $rejected.weeklyRemaining -or ($rejected.weeklyResetsAt -and $Quota.weeklyResetsAt -gt $rejected.weeklyResetsAt))
+        if(!$five -and !$week){return $false}
+    }
     if($script:QuotaBasis -eq 'layered'){
         if(!$Quota.allowed -or $null -eq $Quota.remaining -or $null -eq $Quota.weeklyRemaining -or $Quota.weeklyRemaining -le $script:WeeklyPauseRemainingPercent){return $false}
         if($State.manualStart){return $Quota.remaining -gt $PauseRemainingPercent}
@@ -1065,19 +1138,18 @@ function Get-GoalDecision($State,$Snapshot,$Quota,[long]$Now) {
 }
 function Get-Decision($State, $Snapshot, $Quota, [long]$Now) {
     if(!(Test-ManagedTask $State) -and !$State.forcePause){return "Wait"}
-    # 会话被桌面端占用时拿不到写入锁，无法直接提交回合。
-    # 但 thread/queue/add 不受写入锁限制：消息进会话队列，客户端自己取走执行，
-    # 上下文仍是原会话。这是实测可用（2026-12-02）的续跑路径。
-    if($Snapshot.threadRuntimeStatus.type -eq 'desktopLocked'){
-        if($State.phase -eq 'resume_submitting'){
-            if([int]$Snapshot.turnCount -gt [int]$State.queueTurnBaseline){return 'ResumeConfirmed'}
-            if($State.resumeSubmittedAt -and ([DateTimeOffset]::UtcNow-[DateTimeOffset]::Parse($State.resumeSubmittedAt)).TotalSeconds -gt 120){return 'DesktopQueueStalled'}
-            return 'Wait'
+    if($State.phase -eq 'resume_submitting'){
+        $turn=Find-ResumeTurn $State $Snapshot
+        if($turn){
+            if($turn.status -eq 'failed'){
+                if(Test-TurnQuotaError $turn){return 'ResumeQuotaRejected'}
+                return 'Failed'
+            }
+            if($turn.status -eq 'interrupted'){return 'UserChanged'}
+            if($turn.status -in @('inProgress','completed')){return 'ResumeConfirmed'}
         }
-        if($State.phase -in @('paused','queued') -and (Test-AutoResumeAllowed $State) -and $Quota.allowed -and (Test-ManagedQuotaReady $Quota $State)){
-            if($State.queueRetryAt -and [long]$State.queueRetryAt -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()){return 'Wait'}
-            return 'DesktopQueueResume'
-        }
+        $isQueue=$State.resumeTransport -eq 'queue' -or (!$State.resumeTransport -and $null -ne $State.queueTurnBaseline)
+        if($isQueue -and $State.resumeSubmittedAt -and $Now - [DateTimeOffset]::Parse($State.resumeSubmittedAt).ToUnixTimeSeconds() -gt 120){return 'CheckQueue'}
         return 'Wait'
     }
     $active = Get-ActiveTurn $Snapshot
@@ -1109,7 +1181,10 @@ function Get-Decision($State, $Snapshot, $Quota, [long]$Now) {
         if ((Test-AutoResumeAllowed $State) -and $Quota.allowed -and (Test-ManagedQuotaReady $Quota $State)) { return 'RecoveryReady' }
         return 'Wait'
     }
-    if ($active -and (Test-QuotaPause $Quota)) { return 'Pause' }
+    if ($active -and (Test-QuotaPause $Quota)) {
+        if($Snapshot.threadRuntimeStatus.type -eq 'desktopLocked'){return 'Wait'}
+        return 'Pause'
+    }
     if (!$active -and $latest -and $latest.status -eq 'failed' -and $Snapshot.threadRuntimeStatus.type -ne 'active') { return 'Failed' }
     if (!$active -and $latest -and $latest.status -eq 'completed' -and $Snapshot.threadRuntimeStatus.type -ne 'active') { return 'Completed' }
     return 'Wait'
@@ -1154,43 +1229,29 @@ function Get-DesktopOwners($Ids) {
     return $owners
 }
 function Get-DesktopSnapshots($Owners) {
-    # 只有被托管（用户勾选）的会话才接管并读取真实状态；未托管会话保持历史目录条目，
-    # 避免为了显示状态去唤醒每一个历史聊天。
     $snapshots=@{}
-    foreach($id in @($Owners.Keys)){
+    foreach($id in $Owners.Keys){
         if(!(Test-ManagedThread $id)){continue}
-        $busy=$false
         try{
-            try{[void](Ensure-ControlThread $id)}catch{if($_.Exception.Message -eq 'thread-busy-elsewhere'){$busy=$true}else{throw}}
-            if($busy){
-                # 桌面端占用该会话（持有写入锁）。回合与 goal 都还能只读，
-                # 所以照样取完整快照，只是标记为 desktopLocked：能看、不能中断。
-                $snapshot=$null
-                try{
-                    $thread=(Invoke-ControlRpc 'thread/read' @{threadId=$id;includeTurns=$true} 30).thread
-                    $goal=$null
-                    try{$goal=(Invoke-ControlRpc 'thread/goal/get' @{threadId=$id} 15).goal}catch{$goal=$null}
-                    if($thread){
-                        $snapshot=ConvertTo-LegacySnapshot $thread $goal
-                        $snapshot.threadRuntimeStatus=@{type='desktopLocked'}
-                    }
-                }catch{$snapshot=$null}
-                if(!$snapshot){
-                    $snapshot=@{
-                        id=$id;hostId='local';originator='Codex Desktop';title=$null
-                        turns=@();turnCount=0;turnHistory=$null;requests=@()
-                        threadRuntimeStatus=@{type='desktopLocked'}
-                        threadGoal=$null;latestTurnStartMessageId=$null
-                    }
-                }
-                $snapshots[$id]=$snapshot
-                continue
-            }
             $snapshot=Read-ControlThread $id $true
-            if($snapshot){$snapshots[$id]=$snapshot}
-        }catch{
-            Write-Event 'snapshot-read-error' @{id=$id;error=$_.Exception.Message}
-        }
+            $rec=$script:Journal.threads[$id]
+            $quota=$script:Journal.lastQuota
+            # 只在需要发出操作时争取写入权；读取运行回执不需要占用聊天。
+            $canClaim=$Mode -eq 'Auto' -and !$script:ObserveOnly -and !$script:ControlLoaded.ContainsKey($id)
+            $running=(Get-ActiveTurn $snapshot) -or $snapshot.threadGoal.status -eq 'active'
+            $canPause=$running -and $quota -and (Test-QuotaPause $quota) -and (!$rec -or $rec.phase -in @('observing','resumed'))
+            $canResume=$rec -and $rec.phase -in @('queued','paused') -and (Test-AutoResumeAllowed $rec) -and (Test-ManagedQuotaReady $quota $rec)
+            if($canClaim -and ($canPause -or $canResume -or ($rec.pendingCommand.action -eq 'Pause' -and $running))){
+                try{
+                    [void](Ensure-ControlThread $id)
+                    $snapshot=Read-ControlThread $id $true
+                }catch{
+                    if($_.Exception.Message -ne 'thread-busy-elsewhere'){throw}
+                    $snapshot.threadRuntimeStatus=@{type='desktopLocked'}
+                }
+            }
+            $snapshots[$id]=$snapshot
+        }catch{Write-Event 'snapshot-read-error' @{id=$id;error=$_.Exception.Message}}
     }
     return $snapshots
 }
@@ -1250,7 +1311,7 @@ function Apply-ThreadCommand($Snapshot) {
     }
     $latest=@(Get-Turns $Snapshot) | Select-Object -Last 1
     $record.pausedTurnId=$latest.turnId;$record.baselineMessageId=$Snapshot.latestTurnStartMessageId
-    $record.resumeMessageId=$null;$record.recoverySeenAt=$null
+    $record.resumeMessageId=$null;$record.submittedTurnId=$null;$record.resumeTransport=$null;$record.queueRetryAt=$null;$record.recoverySeenAt=$null
     $record.pausedForGoal=$Snapshot.threadGoal.status -in @('paused','usageLimited')
     $record.pausedSource=$(if($Snapshot.threadGoal.status -eq 'usageLimited'){'quota'}else{'manual'})
     if($record.pausedForGoal){$g=$Snapshot.threadGoal;$record.pausedGoal=@{objective=$g.objective;createdAt=$g.createdAt;tokenBudget=$g.tokenBudget};$record.pausedGoalUpdatedAt=$g.updatedAt}
@@ -1343,7 +1404,7 @@ function Start-AllMonitor {
             foreach($chat in $catalog.chats){
                 $snapshot=$snapshots[$chat.id];$record=$fleet.threads[$chat.id]
                 $title=$(if($snapshot.title){[string]$snapshot.title}else{[string]$chat.title})
-                $status=Get-ThreadRuntimeLabel $snapshot
+                $status=$(if(Test-ManagedThread $chat.id){Get-ThreadRuntimeLabel $snapshot}else{'未托管'})
                 $fleet.chats+=@{id=$chat.id;title=($title -replace '[\r\n\t]',' ');runtime=$status;goalStatus=$snapshot.threadGoal.status;monitorPhase=$record.phase;workspace=$chat.cwd;waitReason=''}
             }
             $activeCount=0;$ordinaryActiveCount=0;$goalCount=0;$busyCount=0
@@ -1397,10 +1458,11 @@ function Start-AllMonitor {
             }
             foreach($chat in $fleet.chats){
                 $record=$fleet.threads[$chat.id];$chat.monitorPhase=$record.phase
-                $chat.runtime=Get-ThreadRuntimeLabel $snapshots[$chat.id];$chat.goalStatus=$snapshots[$chat.id].threadGoal.status
+                $chat.runtime=$(if(Test-ManagedThread $chat.id){Get-ThreadRuntimeLabel $snapshots[$chat.id]}else{'未托管'});$chat.goalStatus=$snapshots[$chat.id].threadGoal.status
                 if($record){$chat.waitReason=$(if(!$snapshots[$chat.id] -and ($record.pendingCommand -or $record.loadRequestedAt -or $record.loadError)){Get-UnloadedWaitReason $record}else{Get-RecoveryWaitReason $record $snapshots[$chat.id] $quota})}
             }
             $fleet.lastCheckedAt=[DateTimeOffset]::UtcNow.ToString('o')
+            Close-ControlIfIdle
             $fleet.readFailureCount=0
             $fleet.lastQuota=$quota;$fleet.lastLiveQuota=$live
             $fleet.settings=Get-MonitorPolicy
@@ -1497,34 +1559,26 @@ function Update-ThreadState($snapshot, $quota, [long]$now) {
                 $script:Journal.phase='paused';Save-Journal;Write-Event 'quota-interrupted' @{turnId=$latest.turnId}
             }
             'UserChanged' { Set-Phase 'cancelled' @{reason='user-or-another-client-started-new-work'} }
-            'DesktopQueueResume' {
-                # 会话在客户端手里，无法提交回合；把续跑指令排进它的队列，由客户端自己取走。
-                $continueText=$(if($script:Journal.pausedSource -eq 'manual'){'用户已主动请求继续此项目。请先检查当前进度，继续原任务中尚未完成的工作，已完成的步骤不要重复执行；若全部完成，请报告完成情况。'}else{'额度已恢复。请先检查当前进度和已完成的操作，从中断处继续原任务；已完成的步骤不要重复执行。'})
-                $clientId=[guid]::NewGuid().ToString()
-                $reply=Invoke-ControlRpc 'thread/queue/add' @{threadId=$ThreadId;clientUserMessageId=$clientId;input=@(@{type='text';text=$continueText})} 30
-                if(-not $reply.queuedSubmission){throw 'queue-not-accepted'}
-                $script:Journal.resumeMessageId=$clientId
-                $script:Journal.queueTurnBaseline=[int]$snapshot.turnCount
-                $script:Journal.resumeSubmittedAt=[DateTimeOffset]::UtcNow.ToString('o')
-                $script:Journal.queueRetryAt=$null
-                $script:Journal.recoverySeenAt=$null
-                Set-Phase 'resume_submitting'
-                Write-Event 'queue-submitted' @{baseline=$script:Journal.queueTurnBaseline}
+            'CheckQueue' {
+                $queued=Find-QueuedResume $ThreadId $script:Journal.resumeMessageId
+                if(!$queued){Set-Phase 'needs_attention' @{reason='resume-outcome-unknown-no-resend'}}
             }
-            'DesktopQueueStalled' {
-                # 指令还在队列里就继续等；已经消失却没产生新回合，才退避重试。
-                $stillQueued=$false
-                try{
-                    $items=@((Invoke-ControlRpc 'thread/queue/list' @{threadId=$ThreadId} 20).data)
-                    foreach($item in $items){if($item.clientUserMessageId -eq $script:Journal.resumeMessageId){$stillQueued=$true}}
-                }catch{$stillQueued=$true}
-                if($stillQueued){
-                    $script:Journal.resumeSubmittedAt=[DateTimeOffset]::UtcNow.ToString('o')
-                } else {
-                    Write-Event 'queue-stalled' @{baseline=$script:Journal.queueTurnBaseline;turns=$snapshot.turnCount}
-                    $script:Journal.resumeSubmittedAt=$null
-                    $script:Journal.queueRetryAt=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+300
-                    Set-Phase 'queued'
+            'ResumeQuotaRejected' {
+                $turn=Find-ResumeTurn $script:Journal $snapshot
+                $script:Journal.pausedTurnId=$turn.turnId
+                $script:Journal.baselineMessageId=$snapshot.latestTurnStartMessageId
+                $script:Journal.manualStart=$false
+                $script:Journal.recoverySeenAt=$null
+                $script:Journal.rejectedQuota=$quota.Clone()
+                $goal=$snapshot.threadGoal
+                if($script:Journal.pausedForGoal -and (!$goal -or !(Test-SameGoal $goal $script:Journal.pausedGoal) -or $goal.status -notin @('usageLimited','paused'))){
+                    Set-Phase 'needs_attention' @{reason='goal-resume-not-confirmed'}
+                }else{
+                    if($script:Journal.pausedForGoal){
+                        $script:Journal.pausedSource=$(if($goal.status -eq 'usageLimited'){'quota'}else{'monitor'})
+                        $script:Journal.pausedGoalUpdatedAt=$goal.updatedAt
+                    }
+                    Set-Phase 'paused' @{reason='server-quota-rejected'}
                 }
             }
             'Pause' {
@@ -1555,18 +1609,31 @@ function Update-ThreadState($snapshot, $quota, [long]$now) {
                 if (!$script:Journal.recoverySeenAt) { $script:Journal.recoverySeenAt=$recoveryNow; Save-Journal; Write-Event 'recovery-first-check' }
                 elseif ($recoveryNow - [long]$script:Journal.recoverySeenAt -ge $RecoveryConfirmSeconds * 1000) {
                     $script:Journal.resumeMessageId=[guid]::NewGuid().ToString()
+                    $script:Journal.submittedTurnId=$null
+                    $script:Journal.rejectedQuota=$null
+                    $script:Journal.queueRetryAt=$null
+                    $script:Journal.resumeTransport=$(if($snapshot.threadRuntimeStatus.type -eq 'desktopLocked'){'queue'}else{'direct'})
                     $script:Journal.resumeSubmittedAt=[DateTimeOffset]::UtcNow.ToString('o')
                     Set-Phase 'resume_submitting'
                     if($script:Journal.pausedForGoal){
                         $currentGoal=(Invoke-QuotaRpc 'thread/goal/get' @{threadId=$ThreadId}).goal
                         $expectedStatus=$(if($script:Journal.pausedSource -eq 'quota'){'usageLimited'}else{'paused'})
                         if(!(Test-SameGoal $currentGoal $script:Journal.pausedGoal) -or $currentGoal.status -ne $expectedStatus -or $currentGoal.updatedAt -ne $script:Journal.pausedGoalUpdatedAt){Set-Phase 'cancelled' @{reason='goal-state-changed'};return 'UserChanged'}
-                        $goalReply=Invoke-QuotaRpc 'thread/goal/set' @{threadId=$ThreadId;status='active'}
+                        $origin=$(if($script:Journal.manualStart){'user'}else{'automatic'})
+                        $goalReply=Invoke-QuotaRpc 'thread/goal/set' @{threadId=$ThreadId;status='active';origin=$origin}
                         if(!(Test-SameGoal $goalReply.goal $script:Journal.pausedGoal) -or $goalReply.goal.status -ne 'active'){throw 'goal-resume-not-confirmed'}
                     }
                     $continueText=$(if($script:Journal.pausedSource -eq 'manual'){'用户已主动请求继续此项目。请先检查当前进度，继续原任务中尚未完成的工作，已完成的步骤不要重复执行；若全部完成，请报告完成情况。'}else{'额度已恢复。请先检查当前进度和已完成的操作，从中断处继续原任务；已完成的步骤不要重复执行。'})
                     $request=@{threadId=$ThreadId;input=@(@{type='text';text=$continueText;text_elements=@()});clientUserMessageId=$script:Journal.resumeMessageId}
+                    if($script:Journal.resumeTransport -eq 'queue'){
+                        $ack=(Invoke-ControlRpc 'thread/queue/add' $request 30).queuedSubmission
+                        if(!$ack.id -or $ack.clientUserMessageId -ne $script:Journal.resumeMessageId){throw 'Unconfirmed queue receipt.'}
+                        Write-Event 'queue-submitted'
+                        break
+                    }
                     $reply=Invoke-Ipc 'thread-follower-start-turn' @{conversationId=$ThreadId;turnStart=@{request=$request;context=@{inheritThreadSettings=$true}}} 2 30 $script:OwnerId
+                    $script:Journal.submittedTurnId=$reply.result.turn.id
+                    Save-Journal
                     Write-Event 'resume-response' @{ok=($reply.resultType -eq 'success')}
                 }
             }
@@ -1574,16 +1641,16 @@ function Update-ThreadState($snapshot, $quota, [long]$now) {
                 $script:Journal.manualStart=$false
                 if($script:Journal.pausedForGoal){
                     $currentGoal=(Invoke-QuotaRpc 'thread/goal/get' @{threadId=$ThreadId}).goal
-                    if($currentGoal -and $currentGoal.status -notin @('active','complete')){Set-Phase 'needs_attention' @{reason='goal-resume-not-confirmed'};return 'Wait'}
+                    if(!(Test-SameGoal $currentGoal $script:Journal.pausedGoal) -or $currentGoal.status -notin @('active','complete')){Set-Phase 'needs_attention' @{reason='goal-resume-not-confirmed'};return 'Wait'}
                 }
-                $script:Journal.resumeTurnId=(Get-Turns $snapshot | Select-Object -Last 1).turnId
+                $script:Journal.resumeTurnId=(Find-ResumeTurn $script:Journal $snapshot).turnId
                 Set-Phase 'resumed' @{turnId=$script:Journal.resumeTurnId}
             }
             'Completed' { Set-Phase 'completed' }
             'Failed' {Set-Phase 'failed' @{reason='non-quota-turn-failure'}}
             'Wait' {
                 if ($script:Journal.phase -in @('paused','queued') -and $script:Journal.recoverySeenAt) { $script:Journal.recoverySeenAt=$null; Save-Journal }
-                if ($script:Journal.phase -eq 'resume_submitting' -and $snapshot.threadRuntimeStatus.type -ne 'desktopLocked' -and $now - [DateTimeOffset]::Parse($script:Journal.resumeSubmittedAt).ToUnixTimeSeconds() -gt 60) { Set-Phase 'needs_attention' @{reason='resume-outcome-unknown-no-resend'} }
+                if ($script:Journal.phase -eq 'resume_submitting' -and $script:Journal.resumeTransport -ne 'queue' -and ($script:Journal.resumeTransport -or $null -eq $script:Journal.queueTurnBaseline) -and $now - [DateTimeOffset]::Parse($script:Journal.resumeSubmittedAt).ToUnixTimeSeconds() -gt 60) { Set-Phase 'needs_attention' @{reason='resume-outcome-unknown-no-resend'} }
                 if ($script:Journal.phase -eq 'pause_pending' -and $now - [DateTimeOffset]::Parse($script:Journal.pausedAt).ToUnixTimeSeconds() -gt 60) { Set-Phase 'needs_attention' @{reason='pause-not-confirmed'} }
             }
         }
@@ -1660,6 +1727,21 @@ if ($PollSeconds -lt 1 -or $NearLimitPollSeconds -lt 1 -or $RecoveryConfirmSecon
 if ($Mode -eq 'Test' -and (!$TestQuotaFile -or !(Test-Path -LiteralPath $TestQuotaFile))) { throw 'Test mode requires -TestQuotaFile.' }
 if ($Mode -ne 'Test' -and $TestQuotaFile) { throw '-TestQuotaFile is only accepted in Test mode.' }
 $lock=$null; $threadMutex=$null; $ownsThreadMutex=$false;$fleetMutex=$null;$ownsFleetMutex=$false
+# 上一轮如果被强杀，后台进程会成为孤儿并继续占着互斥体，新实例就会一直“抢不到”，
+# 表现为状态文件不再更新、界面停在旧数据。启动时先清掉这些孤儿（只针对本状态目录）。
+function Clear-OrphanBackends {
+    try{
+        foreach($p in @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe'" -ErrorAction Stop)){
+            if([int]$p.ProcessId -eq $PID){continue}
+            $cmd=[string]$p.CommandLine
+            if($cmd -notmatch 'backend\.ps1'){continue}
+            if($cmd -notmatch [regex]::Escape([string]$StateDirectory)){continue}
+            if(Get-Process -Id $p.ParentProcessId -ErrorAction SilentlyContinue){continue}
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    }catch{}
+}
+if($All -and $Mode -ne 'Monitor' -and $Mode -ne 'Test'){Clear-OrphanBackends}
 try {
     $readonlySuffix=$(if($Mode -eq 'Monitor'){'-Readonly-'+[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($script:RunDirectory))).Substring(0,16)}else{''})
     $fleetMutex=[Threading.Mutex]::new($false,('Local\CodexQuotaMonitorAll'+$readonlySuffix))
